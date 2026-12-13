@@ -1,0 +1,99 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: bitxu-backup-cloud
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-vault-pvc
+  namespace: bitxu-backup-cloud
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Ti
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bitxu-backup-service
+  namespace: bitxu-backup-cloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bitxu-backup-service
+  template:
+    metadata:
+      labels:
+        app: bitxu-backup-service
+    spec:
+      containers:
+        - name: bitxu-backup-service
+          image: ghcr.io/bitxu-com/bitxu-backup-service:1.0.0
+          ports:
+            - containerPort: 8090
+          env:
+            - name: BITXU_BACKUP_PORT
+              value: "8090"
+            - name: BITXU_BACKUP_DATA_DIR
+              value: "/var/lib/bitxu-backup-service"
+            - name: BITXU_PUBLIC_URL
+              value: "https://backup.is.bitxu.com"
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: stripe_secret_key
+                  optional: true
+            - name: STRIPE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: stripe_webhook_secret
+                  optional: true
+          volumeMounts:
+            - name: vault-data
+              mountPath: /var/lib/bitxu-backup-service
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8090
+            initialDelaySeconds: 3
+            periodSeconds: 10
+      volumes:
+        - name: vault-data
+          persistentVolumeClaim:
+            claimName: backup-vault-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bitxu-backup-service
+  namespace: bitxu-backup-cloud
+spec:
+  selector:
+    app: bitxu-backup-service
+  ports:
+    - port: 8090
+      targetPort: 8090
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: bitxu-backup-service
+  namespace: bitxu-backup-cloud
+spec:
+  rules:
+    - host: backup.is.bitxu.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: bitxu-backup-service
+                port:
+                  number: 8090
