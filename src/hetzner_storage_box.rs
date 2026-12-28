@@ -1,3 +1,4 @@
+use crate::plans::{ALLOWED_HETZNER_BOX_TYPES, ALLOWED_HETZNER_LOCATIONS};
 use axum::body::Bytes;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -35,17 +36,18 @@ impl HetznerStorageBoxApiConfig {
             .unwrap_or_else(|| DEFAULT_HETZNER_API_URL.to_string());
         let default_location = std::env::var("BITXU_HETZNER_LOCATION")
             .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| ALLOWED_HETZNER_LOCATIONS.contains(&s.as_str()))
             .unwrap_or_else(|| DEFAULT_HETZNER_LOCATION.to_string());
         let webdav_scheme = std::env::var("BITXU_HETZNER_WEBDAV_SCHEME")
             .ok()
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| s == "http" || s == "https")
             .unwrap_or_else(|| DEFAULT_WEBDAV_SCHEME.to_string());
+        // Zero-Risk default: automatically delete the Storage Box when subscription is canceled or expires unpaid.
         let auto_delete_on_cancel = std::env::var("BITXU_HETZNER_AUTO_DELETE_ON_CANCEL")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+            .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+            .unwrap_or(true);
         Some(Self {
             api_base_url,
             api_token,
@@ -73,6 +75,17 @@ pub struct HetznerStorageBoxClient {
     pub cfg: HetznerStorageBoxApiConfig,
     http: reqwest::Client,
     created_dirs: Arc<RwLock<HashSet<String>>>,
+}
+
+pub fn validate_location(loc: Option<&str>, fallback: &str) -> Result<String, String> {
+    match loc.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        None => Ok(fallback.to_string()),
+        Some(l) if ALLOWED_HETZNER_LOCATIONS.contains(&l.as_str()) => Ok(l),
+        Some(other) => Err(format!(
+            "Ubicació Hetzner no suportada '{other}'. Només disponibles: {}",
+            ALLOWED_HETZNER_LOCATIONS.join(", ")
+        )),
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -157,18 +170,34 @@ impl HetznerStorageBoxClient {
         format!("{}://{}/{}", self.cfg.webdav_scheme, server, encoded)
     }
 
+    fn api_url(&self, path: &str) -> String {
+        format!(
+            "{}/{}",
+            self.cfg.api_base_url.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        )
+    }
+
     pub async fn create_box(
         &self,
         instance_id: &str,
         box_type: &str,
+        location_override: Option<&str>,
     ) -> Result<ProvisionedStorageBox, String> {
-        let url = format!("{}/storage_boxes", self.cfg.api_base_url.trim_end_matches('/'));
+        if !ALLOWED_HETZNER_BOX_TYPES.contains(&box_type) {
+            return Err(format!(
+                "Tipus de Storage Box no suportat '{box_type}'. Només: {}",
+                ALLOWED_HETZNER_BOX_TYPES.join(", ")
+            ));
+        }
+        let target_location = validate_location(location_override, &self.cfg.default_location)?;
+        let url = self.api_url("/storage_boxes");
         let name = sanitize_box_name(instance_id);
         let password = generate_compliant_password();
         let payload = json!({
             "name": name,
             "storage_box_type": box_type,
-            "location": self.cfg.default_location,
+            "location": target_location,
             "password": password,
             "access_settings": {
                 "webdav_enabled": true,
@@ -179,6 +208,7 @@ impl HetznerStorageBoxClient {
             },
             "labels": {
                 "bitxu_instance": instance_id,
+                "service_role": "backup_only",
                 "managed_by": "bitxu-backup-service"
             }
         });
@@ -217,8 +247,8 @@ impl HetznerStorageBoxClient {
             .to_string();
         let location = sb
             .get("location")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.cfg.default_location)
+            .and_then(|v| v.as_str().or_else(|| v.get("name").and_then(Value::as_str)))
+            .unwrap_or(&target_location)
             .to_string();
         let status = sb
             .get("status")
@@ -247,11 +277,33 @@ impl HetznerStorageBoxClient {
         })
     }
 
+    pub async fn get_box(&self, box_id: u64) -> Result<Value, String> {
+        let url = self.api_url(&format!("/storage_boxes/{box_id}"));
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.cfg.api_token)
+            .send()
+            .await
+            .map_err(|e| format!("Error consultant Storage Box {box_id}: {e}"))?;
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
+            return Err(format!("Hetzner GET /storage_boxes/{box_id} HTTP {st}: {text}"));
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("JSON invàlid de Hetzner GET /storage_boxes/{box_id}: {e}"))?;
+        Ok(val.get("storage_box").cloned().unwrap_or(val))
+    }
+
     pub async fn change_box_type(&self, box_id: u64, new_type: &str) -> Result<(), String> {
-        let url = format!(
-            "{}/storage_boxes/{box_id}/actions/change_type",
-            self.cfg.api_base_url.trim_end_matches('/')
-        );
+        if !ALLOWED_HETZNER_BOX_TYPES.contains(&new_type) {
+            return Err(format!(
+                "Tipus de Storage Box no suportat '{new_type}'. Només: {}",
+                ALLOWED_HETZNER_BOX_TYPES.join(", ")
+            ));
+        }
+        let url = self.api_url(&format!("/storage_boxes/{box_id}/actions/change_type"));
         let resp = self
             .http
             .post(&url)
@@ -269,10 +321,7 @@ impl HetznerStorageBoxClient {
     }
 
     pub async fn delete_box(&self, box_id: u64) -> Result<(), String> {
-        let url = format!(
-            "{}/storage_boxes/{box_id}",
-            self.cfg.api_base_url.trim_end_matches('/')
-        );
+        let url = self.api_url(&format!("/storage_boxes/{box_id}"));
         let resp = self
             .http
             .delete(&url)
@@ -286,6 +335,138 @@ impl HetznerStorageBoxClient {
         let st = resp.status();
         let txt = resp.text().await.unwrap_or_default();
         Err(format!("Hetzner DELETE /storage_boxes/{box_id} HTTP {st}: {txt}"))
+    }
+
+    pub async fn list_snapshots(&self, box_id: u64) -> Result<Vec<Value>, String> {
+        let url = self.api_url(&format!("/storage_boxes/{box_id}/snapshots"));
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.cfg.api_token)
+            .send()
+            .await
+            .map_err(|e| format!("Error llistant snapshots de Storage Box {box_id}: {e}"))?;
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
+            return Err(format!("Hetzner GET /storage_boxes/{box_id}/snapshots HTTP {st}: {text}"));
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("JSON invàlid llistant snapshots Hetzner: {e}"))?;
+        Ok(val
+            .get("snapshots")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn create_snapshot(
+        &self,
+        box_id: u64,
+        description: Option<&str>,
+    ) -> Result<Value, String> {
+        let url = self.api_url(&format!("/storage_boxes/{box_id}/snapshots"));
+        let payload = match description.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => json!({ "description": d }),
+            None => json!({}),
+        };
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.cfg.api_token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("Error creant snapshot a Storage Box {box_id}: {e}"))?;
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
+            return Err(format!("Hetzner POST /storage_boxes/{box_id}/snapshots HTTP {st}: {text}"));
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("JSON invàlid creant snapshot Hetzner: {e}"))?;
+        Ok(val.get("snapshot").cloned().unwrap_or(val))
+    }
+
+    pub async fn delete_snapshot(&self, box_id: u64, snapshot_id: u64) -> Result<(), String> {
+        let url = self.api_url(&format!("/storage_boxes/{box_id}/snapshots/{snapshot_id}"));
+        let resp = self
+            .http
+            .delete(&url)
+            .bearer_auth(&self.cfg.api_token)
+            .send()
+            .await
+            .map_err(|e| format!("Error eliminant snapshot {snapshot_id} de Storage Box {box_id}: {e}"))?;
+        if resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let st = resp.status();
+        let txt = resp.text().await.unwrap_or_default();
+        Err(format!(
+            "Hetzner DELETE /storage_boxes/{box_id}/snapshots/{snapshot_id} HTTP {st}: {txt}"
+        ))
+    }
+
+    pub async fn list_storage_box_types(&self) -> Result<Vec<Value>, String> {
+        let url = self.api_url("/storage_box_types");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.cfg.api_token)
+            .send()
+            .await
+            .map_err(|e| format!("Error consultant /storage_box_types a Hetzner: {e}"))?;
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
+            return Err(format!("Hetzner GET /storage_box_types HTTP {st}: {text}"));
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("JSON invàlid de Hetzner /storage_box_types: {e}"))?;
+        let all = val
+            .get("storage_box_types")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(all
+            .into_iter()
+            .filter(|t| {
+                t.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| ALLOWED_HETZNER_BOX_TYPES.contains(&n.to_ascii_lowercase().as_str()))
+            })
+            .collect())
+    }
+
+    pub async fn list_locations(&self) -> Result<Vec<Value>, String> {
+        let url = self.api_url("/locations");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.cfg.api_token)
+            .send()
+            .await
+            .map_err(|e| format!("Error consultant /locations a Hetzner: {e}"))?;
+        let st = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !st.is_success() {
+            return Err(format!("Hetzner GET /locations HTTP {st}: {text}"));
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("JSON invàlid de Hetzner /locations: {e}"))?;
+        let all = val
+            .get("locations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(all
+            .into_iter()
+            .filter(|l| {
+                l.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| ALLOWED_HETZNER_LOCATIONS.contains(&n.to_ascii_lowercase().as_str()))
+            })
+            .collect())
     }
 
     pub async fn ensure_parent_dirs(
@@ -421,13 +602,13 @@ mod tests {
             api_token: "tok".into(),
             default_location: "fsn1".into(),
             webdav_scheme: "https".into(),
-            auto_delete_on_cancel: false,
+            auto_delete_on_cancel: true,
         };
         let client = HetznerStorageBoxClient::new(cfg, reqwest::Client::new());
         let sb = ProvisionedStorageBox {
             id: 42,
             name: "bitxu-test".into(),
-            storage_box_type: "bx11".into(),
+            storage_box_type: "bx21".into(),
             location: "fsn1".into(),
             server: "u12345.your-storagebox.de".into(),
             username: "u12345".into(),
@@ -438,5 +619,12 @@ mod tests {
             client.webdav_url(&sb, "/docs/my file.txt"),
             "https://u12345.your-storagebox.de/docs/my%20file.txt"
         );
+    }
+
+    #[test]
+    fn validates_only_real_eu_hetzner_locations() {
+        assert_eq!(validate_location(None, "fsn1").unwrap(), "fsn1");
+        assert_eq!(validate_location(Some("HEL1"), "fsn1").unwrap(), "hel1");
+        assert!(validate_location(Some("us-east"), "fsn1").is_err());
     }
 }

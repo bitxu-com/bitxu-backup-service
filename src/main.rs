@@ -1,6 +1,10 @@
+use bitxu_backup_service::billing::ZeroRiskPolicy;
 use bitxu_backup_service::hetzner_s3::HetznerS3Config;
 use bitxu_backup_service::hetzner_storage_box::HetznerStorageBoxApiConfig;
-use bitxu_backup_service::{build_router, BackupServiceConfig, BackupServiceState};
+use bitxu_backup_service::{
+    build_router, run_zero_risk_sweep, BackupServiceConfig, BackupServiceState,
+};
+use chrono::Utc;
 use std::env;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
@@ -25,6 +29,11 @@ async fn main() {
         .unwrap_or_else(|_| format!("http://127.0.0.1:{port}"));
     let hetzner_s3 = HetznerS3Config::from_env();
     let hetzner_storage_box = HetznerStorageBoxApiConfig::from_env();
+    let zero_risk = ZeroRiskPolicy::from_env();
+    let admin_token = env::var("BITXU_ADMIN_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let cors_origin = env::var("BITXU_CORS_ORIGIN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -33,11 +42,17 @@ async fn main() {
 
     if let Some(ref sb) = hetzner_storage_box {
         tracing::info!(
-            "Mode risc zero actiu: Hetzner Storage Box API (ubicació={}, auto_delete_on_cancel={})",
+            "Mode risc zero backup-only actiu: Hetzner Storage Box API (ubicació={}, auto_delete_on_cancel={})",
             sb.default_location,
             sb.auto_delete_on_cancel
         );
     }
+    tracing::info!(
+        "Rellotge suís econòmic actiu: dia de cobrament={}, pre-billing={}d, gràcia={}d",
+        zero_risk.billing_anchor_day,
+        zero_risk.pre_billing_lead_days,
+        zero_risk.grace_period_days
+    );
     if let Some(ref h) = hetzner_s3 {
         tracing::info!(
             "Backend S3 fallback actiu: Hetzner Object Storage (regió={}, mode={})",
@@ -62,11 +77,29 @@ async fn main() {
         hetzner_s3,
         hetzner_storage_box,
         cors_origin,
+        zero_risk,
+        admin_token,
     };
 
     let state = BackupServiceState::load_or_init(cfg)
         .await
         .expect("No s'ha pogut inicialitzar bitxu-backup-service");
+
+    // Swiss-watch zero-risk background reaper (every 5 minutes)
+    let reaper_state = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+        loop {
+            tick.tick().await;
+            let report = run_zero_risk_sweep(&reaper_state, Utc::now()).await;
+            let deprov = report["deprovisioned"].as_u64().unwrap_or(0);
+            let rem = report["reminders_sent"].as_u64().unwrap_or(0);
+            let ret = report["retry_pending"].as_u64().unwrap_or(0);
+            if deprov > 0 || rem > 0 || ret > 0 {
+                tracing::info!(%report, "Zero-risk billing sweep executat");
+            }
+        }
+    });
 
     let addr = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
