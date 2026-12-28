@@ -1,16 +1,26 @@
+pub mod hetzner_s3;
+pub mod hetzner_storage_box;
 pub mod plans;
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    extract::{Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
 use chrono::{DateTime, Utc};
+use hetzner_s3::{HetznerS3Client, HetznerS3Config};
+use hetzner_storage_box::{
+    HetznerStorageBoxApiConfig, HetznerStorageBoxClient, ProvisionedStorageBox,
+};
 use hmac::{Hmac, Mac};
-use plans::{builtin_plans, clamp_retention, find_plan, select_keys_to_prune, BackupPlan};
+use plans::{
+    builtin_plans, clamp_retention, find_plan, select_keys_to_prune, BackupPlan,
+    MIN_PAID_MARKUP_PERCENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -31,6 +41,31 @@ pub struct BackupServiceConfig {
     pub stripe_secret_key: Option<String>,
     pub stripe_webhook_secret: Option<String>,
     pub allow_test_quota_override: bool,
+    pub hetzner_s3: Option<HetznerS3Config>,
+    pub hetzner_storage_box: Option<HetznerStorageBoxApiConfig>,
+    pub cors_origin: Option<String>,
+}
+
+#[derive(Clone)]
+pub enum ObjectBackend {
+    LocalFs,
+    HetznerS3(HetznerS3Client),
+}
+
+impl ObjectBackend {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::LocalFs => "local_fs",
+            Self::HetznerS3(_) => "hetzner_object_storage",
+        }
+    }
+
+    pub fn region(&self) -> Option<&str> {
+        match self {
+            Self::LocalFs => None,
+            Self::HetznerS3(c) => Some(&c.cfg.region),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +91,10 @@ pub struct StoredObjectMeta {
     pub last_modified: DateTime<Utc>,
 }
 
+fn current_ym() -> String {
+    Utc::now().format("%Y-%m").to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceAccount {
     pub instance_id: String,
@@ -70,9 +109,42 @@ pub struct InstanceAccount {
     pub bucket: String,
     pub quota_bytes: u64,
     pub used_bytes: u64,
+    #[serde(default)]
+    pub egress_month: String,
+    #[serde(default)]
+    pub monthly_egress_bytes: u64,
+    /// `0` means unlimited egress (for Storage Box / SX plans).
+    #[serde(default)]
+    pub egress_cap_bytes: u64,
+    #[serde(default)]
+    pub storage_box: Option<ProvisionedStorageBox>,
+    #[serde(default)]
+    pub pending_dedicated_provisioning: bool,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub objects: BTreeMap<String, StoredObjectMeta>,
+}
+
+impl InstanceAccount {
+    /// Returns `0` when traffic is unlimited.
+    fn effective_egress_cap(&self) -> u64 {
+        if self.egress_cap_bytes > 0 {
+            return self.egress_cap_bytes;
+        }
+        match find_plan(&self.plan_id) {
+            Some(p) if p.unlimited_egress => 0,
+            Some(p) => p.monthly_egress_cap_bytes,
+            None => 10 * 1024 * 1024 * 1024,
+        }
+    }
+
+    fn normalize_egress_month(&mut self) {
+        let ym = current_ym();
+        if self.egress_month != ym {
+            self.egress_month = ym;
+            self.monthly_egress_bytes = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -84,6 +156,8 @@ struct PersistedState {
 pub struct BackupServiceState {
     pub cfg: BackupServiceConfig,
     http: reqwest::Client,
+    backend: ObjectBackend,
+    storage_box_client: Option<HetznerStorageBoxClient>,
     inner: Arc<RwLock<PersistedState>>,
 }
 
@@ -98,9 +172,31 @@ impl BackupServiceState {
         } else {
             PersistedState::default()
         };
+        let http = reqwest::Client::new();
+        let backend = match cfg.hetzner_s3.clone() {
+            Some(hcfg) => {
+                let client = HetznerS3Client::new(hcfg.clone(), http.clone());
+                if hcfg.bucket_mode == hetzner_s3::HetznerBucketMode::SharedPrefix {
+                    if let Err(e) = client.ensure_bucket(&hcfg.master_bucket).await {
+                        tracing::warn!(
+                            "No s'ha pogut verificar/crear el bucket mestre Hetzner '{}' a l'arrencada: {e}",
+                            hcfg.master_bucket
+                        );
+                    }
+                }
+                ObjectBackend::HetznerS3(client)
+            }
+            None => ObjectBackend::LocalFs,
+        };
+        let storage_box_client = cfg
+            .hetzner_storage_box
+            .clone()
+            .map(|scfg| HetznerStorageBoxClient::new(scfg, http.clone()));
         Ok(Self {
             cfg,
-            http: reqwest::Client::new(),
+            http,
+            backend,
+            storage_box_client,
             inner: Arc::new(RwLock::new(loaded)),
         })
     }
@@ -117,7 +213,6 @@ impl BackupServiceState {
         Ok(())
     }
 
-    /// Recomputes `used_bytes` from objects map so accounting stays invariant.
     fn recompute_usage(inst: &mut InstanceAccount) {
         inst.used_bytes = inst.objects.values().map(|o| o.size_bytes).sum();
     }
@@ -127,12 +222,131 @@ impl BackupServiceState {
         let rel = sanitize_object_key(key)?;
         Ok(self.cfg.data_dir.join("objects").join(bucket_clean).join(rel))
     }
+
+    fn active_backend_name(&self, sb: Option<&ProvisionedStorageBox>) -> &'static str {
+        if sb.is_some() && self.storage_box_client.is_some() {
+            "hetzner_storage_box"
+        } else {
+            self.backend.name()
+        }
+    }
+
+    async fn backend_put(
+        &self,
+        storage_box: Option<&ProvisionedStorageBox>,
+        bucket: &str,
+        key: &str,
+        body: Bytes,
+    ) -> Result<String, String> {
+        if let (Some(sb), Some(sb_client)) = (storage_box, &self.storage_box_client) {
+            return sb_client.webdav_put(sb, key, body).await;
+        }
+        match &self.backend {
+            ObjectBackend::LocalFs => {
+                let disk_path = self.object_disk_path(bucket, key)?;
+                if let Some(parent) = disk_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let tmp = disk_path.with_extension("part");
+                fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+                fs::rename(&tmp, &disk_path).map_err(|e| e.to_string())?;
+                Ok(sha256_hex(&body))
+            }
+            ObjectBackend::HetznerS3(client) => {
+                client
+                    .put_object(bucket, key, body, "application/octet-stream")
+                    .await
+            }
+        }
+    }
+
+    async fn backend_get(
+        &self,
+        storage_box: Option<&ProvisionedStorageBox>,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<Bytes>, String> {
+        if let (Some(sb), Some(sb_client)) = (storage_box, &self.storage_box_client) {
+            return sb_client.webdav_get(sb, key).await;
+        }
+        match &self.backend {
+            ObjectBackend::LocalFs => {
+                let disk_path = self.object_disk_path(bucket, key)?;
+                match fs::read(&disk_path) {
+                    Ok(v) => Ok(Some(Bytes::from(v))),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            ObjectBackend::HetznerS3(client) => client.get_object(bucket, key).await,
+        }
+    }
+
+    async fn backend_delete(
+        &self,
+        storage_box: Option<&ProvisionedStorageBox>,
+        bucket: &str,
+        key: &str,
+    ) -> Result<(), String> {
+        if let (Some(sb), Some(sb_client)) = (storage_box, &self.storage_box_client) {
+            return sb_client.webdav_delete(sb, key).await;
+        }
+        match &self.backend {
+            ObjectBackend::LocalFs => {
+                if let Ok(path) = self.object_disk_path(bucket, key) {
+                    let _ = fs::remove_file(path);
+                }
+                Ok(())
+            }
+            ObjectBackend::HetznerS3(client) => client.delete_object(bucket, key).await,
+        }
+    }
+}
+
+async fn cors_middleware(
+    State(state): State<BackupServiceState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let origin = state
+        .cfg
+        .cors_origin
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("https://bitxu.com");
+
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(resp.headers_mut(), origin);
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    apply_cors_headers(resp.headers_mut(), origin);
+    resp
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap, origin: &str) {
+    if let Ok(v) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, HEAD, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, X-Bitxu-Access-Key, X-Bitxu-Secret-Key",
+        ),
+    );
 }
 
 pub fn build_router(state: BackupServiceState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/api/plans", get(handle_list_plans))
+        .route("/api/storage/provider", get(handle_storage_provider))
         .route("/api/instances", post(handle_provision_instance))
         .route("/api/instances/me", get(handle_instance_me))
         .route("/api/billing/checkout", post(handle_billing_checkout))
@@ -146,6 +360,7 @@ pub fn build_router(state: BackupServiceState) -> Router {
                 .head(handle_s3_head_object)
                 .delete(handle_s3_delete_object),
         )
+        .layer(middleware::from_fn_with_state(state.clone(), cors_middleware))
         .with_state(state)
 }
 
@@ -280,12 +495,69 @@ async fn authenticate_headers(
     ))
 }
 
-async fn handle_list_plans() -> Json<Value> {
+async fn handle_list_plans(State(state): State<BackupServiceState>) -> Json<Value> {
+    let upstream = if state.storage_box_client.is_some() {
+        "hetzner_storage_box"
+    } else {
+        state.backend.name()
+    };
+    let region = state
+        .storage_box_client
+        .as_ref()
+        .map(|c| c.cfg.default_location.as_str())
+        .or_else(|| state.backend.region());
     Json(json!({
         "currency": "eur",
         "billing_provider": "stripe",
+        "upstream_provider": upstream,
+        "eu_sovereign": true,
+        "eu_region": region,
+        "zero_risk_pay_first": true,
+        "min_markup_percent": MIN_PAID_MARKUP_PERCENT,
         "plans": builtin_plans(),
     }))
+}
+
+async fn handle_storage_provider(State(state): State<BackupServiceState>) -> Json<Value> {
+    let sb_info = match &state.storage_box_client {
+        Some(c) => json!({
+            "enabled": true,
+            "provider": "Hetzner Storage Box API",
+            "location": c.cfg.default_location,
+            "auto_delete_on_cancel": c.cfg.auto_delete_on_cancel,
+            "zero_risk_pay_first": true
+        }),
+        None => json!({
+            "enabled": false,
+            "zero_risk_pay_first": true
+        }),
+    };
+    match &state.backend {
+        ObjectBackend::HetznerS3(client) => Json(json!({
+            "backend": "hetzner_object_storage",
+            "provider": "Hetzner Object Storage",
+            "region": client.cfg.region,
+            "endpoint": client.cfg.endpoint,
+            "bucket_mode": client.cfg.bucket_mode.as_str(),
+            "master_bucket": client.cfg.master_bucket,
+            "hetzner_storage_box": sb_info,
+            "eu_sovereign": true,
+            "zero_risk_pay_first": true,
+            "min_markup_percent": MIN_PAID_MARKUP_PERCENT,
+        })),
+        ObjectBackend::LocalFs => Json(json!({
+            "backend": "local_fs",
+            "provider": "Local Filesystem (Dev/Fallback)",
+            "region": Value::Null,
+            "endpoint": format!("{}/s3", state.cfg.public_url.trim_end_matches('/')),
+            "bucket_mode": "local_dir",
+            "master_bucket": Value::Null,
+            "hetzner_storage_box": sb_info,
+            "eu_sovereign": true,
+            "zero_risk_pay_first": true,
+            "min_markup_percent": MIN_PAID_MARKUP_PERCENT,
+        })),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,6 +568,8 @@ struct ProvisionInstanceBody {
     plan_id: Option<String>,
     #[serde(default)]
     quota_bytes_override: Option<u64>,
+    #[serde(default)]
+    egress_cap_bytes_override: Option<u64>,
 }
 
 async fn handle_provision_instance(
@@ -310,14 +584,42 @@ async fn handle_provision_instance(
             "Cal especificar instance_id i email",
         );
     }
-    let plan_id = body.plan_id.as_deref().unwrap_or("tier-100gb");
-    let Some(plan) = find_plan(plan_id) else {
-        return err_json(StatusCode::BAD_REQUEST, "unknown_plan", format!("Pla desconegut: {plan_id}"));
+
+    let requested_plan_id = body.plan_id.as_deref().unwrap_or("tier-free");
+    let Some(requested_plan) = find_plan(requested_plan_id) else {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "unknown_plan",
+            format!("Pla desconegut: {requested_plan_id}"),
+        );
     };
 
-    let mut guard = state.inner.write().await;
-    if let Some(existing) = guard.instances.get(instance_id).cloned() {
-        return (StatusCode::OK, Json(instance_credentials_json(&state, &existing))).into_response();
+    // Zero-Risk Pay-First invariant:
+    // Never provision paid Hetzner Storage Boxes before a verified Stripe payment webhook.
+    let checkout_required_for_plan = if !requested_plan.is_free {
+        Some(requested_plan.id.clone())
+    } else {
+        None
+    };
+
+    let active_plan = if !requested_plan.is_free && !state.cfg.allow_test_quota_override {
+        find_plan("tier-free").unwrap()
+    } else if !requested_plan.is_free && body.quota_bytes_override.is_none() && state.storage_box_client.is_some() {
+        // Even in test mode when Storage Box API is configured, enforce pay-first on signup
+        find_plan("tier-free").unwrap()
+    } else {
+        requested_plan.clone()
+    };
+
+    {
+        let guard = state.inner.read().await;
+        if let Some(existing) = guard.instances.get(instance_id).cloned() {
+            let mut resp_json = instance_credentials_json(&state, &existing);
+            if let Some(req_pid) = checkout_required_for_plan {
+                resp_json["checkout_required_for_plan"] = json!(req_pid);
+            }
+            return (StatusCode::OK, Json(resp_json)).into_response();
+        }
     }
 
     let slug = sanitize_instance_slug(instance_id);
@@ -326,16 +628,36 @@ async fn handle_provision_instance(
     } else {
         format!("bitxu-{slug}")
     };
+
+    // Only ensure S3 fallback bucket if configured; never order paid Storage Boxes here.
+    if let ObjectBackend::HetznerS3(ref client) = state.backend {
+        if let Err(e) = client.ensure_tenant_storage(&bucket).await {
+            return err_json(
+                StatusCode::BAD_GATEWAY,
+                "upstream_s3_provision_failed",
+                format!("No s'ha pogut aprovisionar el bucket a Hetzner Object Storage: {e}"),
+            );
+        }
+    }
+
     let quota_bytes = if state.cfg.allow_test_quota_override {
-        body.quota_bytes_override.unwrap_or(plan.quota_bytes).max(1)
+        body.quota_bytes_override
+            .unwrap_or(active_plan.quota_bytes)
+            .max(1)
     } else {
-        plan.quota_bytes
+        active_plan.quota_bytes
+    };
+    let egress_cap_bytes = if state.cfg.allow_test_quota_override {
+        body.egress_cap_bytes_override
+            .unwrap_or(active_plan.monthly_egress_cap_bytes)
+    } else {
+        active_plan.monthly_egress_cap_bytes
     };
 
     let acc = InstanceAccount {
         instance_id: instance_id.to_string(),
         email: body.email.trim().to_string(),
-        plan_id: plan.id,
+        plan_id: active_plan.id,
         subscription_status: SubscriptionStatus::Active,
         stripe_customer_id: None,
         stripe_subscription_id: None,
@@ -345,15 +667,30 @@ async fn handle_provision_instance(
         bucket,
         quota_bytes,
         used_bytes: 0,
+        egress_month: current_ym(),
+        monthly_egress_bytes: 0,
+        egress_cap_bytes,
+        storage_box: None,
+        pending_dedicated_provisioning: false,
         created_at: Utc::now(),
         objects: BTreeMap::new(),
     };
+
+    let mut guard = state.inner.write().await;
+    if let Some(existing) = guard.instances.get(instance_id).cloned() {
+        return (StatusCode::OK, Json(instance_credentials_json(&state, &existing))).into_response();
+    }
     guard.instances.insert(acc.instance_id.clone(), acc.clone());
     drop(guard);
     if let Err(e) = state.save().await {
         return err_json(StatusCode::INTERNAL_SERVER_ERROR, "persist_failed", e);
     }
-    (StatusCode::CREATED, Json(instance_credentials_json(&state, &acc))).into_response()
+
+    let mut resp_json = instance_credentials_json(&state, &acc);
+    if let Some(req_pid) = checkout_required_for_plan {
+        resp_json["checkout_required_for_plan"] = json!(req_pid);
+    }
+    (StatusCode::CREATED, Json(resp_json)).into_response()
 }
 
 fn instance_credentials_json(state: &BackupServiceState, acc: &InstanceAccount) -> Value {
@@ -364,6 +701,12 @@ fn instance_credentials_json(state: &BackupServiceState, acc: &InstanceAccount) 
     } else {
         ((acc.used_bytes as f64 / acc.quota_bytes as f64) * 10000.0).round() / 100.0
     };
+    let egress_used = if acc.egress_month == current_ym() {
+        acc.monthly_egress_bytes
+    } else {
+        0
+    };
+    let cap = acc.effective_egress_cap();
     json!({
         "instance_id": acc.instance_id,
         "email": acc.email,
@@ -375,10 +718,19 @@ fn instance_credentials_json(state: &BackupServiceState, acc: &InstanceAccount) 
         "secret_key": acc.secret_key,
         "s3_bucket": acc.bucket,
         "s3_endpoint": format!("{}/s3", state.cfg.public_url.trim_end_matches('/')),
+        "storage_backend": state.active_backend_name(acc.storage_box.as_ref()),
+        "eu_region": acc.storage_box.as_ref().map(|b| b.location.as_str()).or_else(|| state.backend.region()),
+        "storage_box_id": acc.storage_box.as_ref().map(|b| b.id),
+        "storage_box_type": acc.storage_box.as_ref().map(|b| b.storage_box_type.as_str()),
+        "storage_box_location": acc.storage_box.as_ref().map(|b| b.location.as_str()),
+        "pending_dedicated_provisioning": acc.pending_dedicated_provisioning,
         "used_bytes": acc.used_bytes,
         "quota_bytes": acc.quota_bytes,
         "remaining_bytes": remaining,
         "usage_percent": usage_percent,
+        "monthly_egress_bytes": egress_used,
+        "egress_cap_bytes": cap,
+        "unlimited_egress": cap == 0,
         "object_count": acc.objects.len(),
         "max_retention": plan.retention,
     })
@@ -403,6 +755,12 @@ async fn handle_instance_me(
     } else {
         ((acc.used_bytes as f64 / acc.quota_bytes as f64) * 10000.0).round() / 100.0
     };
+    let egress_used = if acc.egress_month == current_ym() {
+        acc.monthly_egress_bytes
+    } else {
+        0
+    };
+    let cap = acc.effective_egress_cap();
     Json(json!({
         "instance_id": acc.instance_id,
         "email": acc.email,
@@ -411,10 +769,19 @@ async fn handle_instance_me(
         "subscription_status": acc.subscription_status,
         "stripe_customer_id": acc.stripe_customer_id,
         "stripe_subscription_id": acc.stripe_subscription_id,
+        "storage_backend": state.active_backend_name(acc.storage_box.as_ref()),
+        "eu_region": acc.storage_box.as_ref().map(|b| b.location.as_str()).or_else(|| state.backend.region()),
+        "storage_box_id": acc.storage_box.as_ref().map(|b| b.id),
+        "storage_box_type": acc.storage_box.as_ref().map(|b| b.storage_box_type.as_str()),
+        "storage_box_location": acc.storage_box.as_ref().map(|b| b.location.as_str()),
+        "pending_dedicated_provisioning": acc.pending_dedicated_provisioning,
         "used_bytes": acc.used_bytes,
         "quota_bytes": acc.quota_bytes,
         "remaining_bytes": remaining,
         "usage_percent": usage_percent,
+        "monthly_egress_bytes": egress_used,
+        "egress_cap_bytes": cap,
+        "unlimited_egress": cap == 0,
         "object_count": acc.objects.len(),
         "max_retention": plan.retention,
         "s3_bucket": acc.bucket,
@@ -448,6 +815,13 @@ async fn handle_billing_checkout(
             format!("Pla desconegut: '{}'", body.plan_id),
         );
     };
+    if plan.is_free {
+        return err_json(
+            StatusCode::BAD_REQUEST,
+            "free_plan_no_checkout",
+            "La capa gratuïta no requereix pagament via Stripe",
+        );
+    }
 
     let success_url = body
         .success_url
@@ -486,6 +860,10 @@ async fn handle_billing_checkout(
                         "mode": "stripe_live",
                         "plan_id": plan.id,
                         "quota_bytes": plan.quota_bytes,
+                        "egress_cap_bytes": plan.monthly_egress_cap_bytes,
+                        "unlimited_egress": plan.unlimited_egress,
+                        "hetzner_product_type": plan.hetzner_product_type,
+                        "provisioning_mode": plan.provisioning_mode,
                         "session_id": data.get("id").cloned().unwrap_or(Value::Null),
                         "checkout_url": data.get("url").cloned().unwrap_or(Value::Null),
                     })),
@@ -519,6 +897,10 @@ async fn handle_billing_checkout(
             "instance_id": inst_id,
             "plan_id": plan.id,
             "quota_bytes": plan.quota_bytes,
+            "egress_cap_bytes": plan.monthly_egress_cap_bytes,
+            "unlimited_egress": plan.unlimited_egress,
+            "hetzner_product_type": plan.hetzner_product_type,
+            "provisioning_mode": plan.provisioning_mode,
             "price_eur_cents": plan.price_eur_cents,
             "session_id": sid,
             "checkout_url": format!("https://checkout.stripe.com/c/pay/{sid}"),
@@ -596,41 +978,108 @@ async fn handle_stripe_webhook(
     let stripe_cust_id = obj.get("customer").and_then(Value::as_str).map(str::to_string);
     let plan_id = obj["metadata"]["plan_id"].as_str().map(str::to_string);
 
-    let mut guard = state.inner.write().await;
-    let target_key = if let Some(ref iid) = instance_id {
-        guard.instances.contains_key(iid).then(|| iid.clone())
-    } else if let Some(ref sid) = stripe_sub_id {
-        guard
-            .instances
-            .values()
-            .find(|a| a.stripe_subscription_id.as_deref() == Some(sid.as_str()))
-            .map(|a| a.instance_id.clone())
-    } else {
-        None
+    // Resolve target instance and snapshot existing Storage Box outside lock for network I/O
+    let (key, existing_box) = {
+        let guard = state.inner.read().await;
+        let target_key = if let Some(ref iid) = instance_id {
+            guard.instances.contains_key(iid).then(|| iid.clone())
+        } else if let Some(ref sid) = stripe_sub_id {
+            guard
+                .instances
+                .values()
+                .find(|a| a.stripe_subscription_id.as_deref() == Some(sid.as_str()))
+                .map(|a| a.instance_id.clone())
+        } else {
+            None
+        };
+        let Some(k) = target_key else {
+            return err_json(
+                StatusCode::NOT_FOUND,
+                "instance_not_found",
+                "Cap instància associada a l'esdeveniment Stripe",
+            );
+        };
+        let sb = guard.instances.get(&k).and_then(|i| i.storage_box.clone());
+        (k, sb)
     };
 
-    let Some(key) = target_key else {
-        return err_json(
-            StatusCode::NOT_FOUND,
-            "instance_not_found",
-            "Cap instància associada a l'esdeveniment Stripe",
-        );
-    };
+    let mut provisioned_box = existing_box.clone();
+    let mut target_plan: Option<BackupPlan> = None;
 
-    let inst = guard.instances.get_mut(&key).unwrap();
     match ev_type {
         "checkout.session.completed" | "customer.subscription.updated" => {
-            if let Some(pid) = plan_id {
-                let Some(plan) = find_plan(&pid) else {
+            if let Some(ref pid) = plan_id {
+                let Some(plan) = find_plan(pid) else {
                     return err_json(
                         StatusCode::BAD_REQUEST,
                         "unknown_plan",
                         format!("Pla desconegut '{pid}' al webhook Stripe"),
                     );
                 };
+                // Provision or resize Hetzner Storage Box ONLY after verified Stripe payment!
+                if plan.provisioning_mode == "auto_storage_box" {
+                    if let (Some(ref sb_client), Some(ref box_type)) =
+                        (&state.storage_box_client, &plan.hetzner_product_type)
+                    {
+                        match existing_box {
+                            None => match sb_client.create_box(&key, box_type).await {
+                                Ok(new_box) => provisioned_box = Some(new_box),
+                                Err(e) => {
+                                    return err_json(
+                                        StatusCode::BAD_GATEWAY,
+                                        "hetzner_provision_failed",
+                                        e,
+                                    );
+                                }
+                            },
+                            Some(mut sb) if sb.storage_box_type != *box_type => {
+                                if let Err(e) = sb_client.change_box_type(sb.id, box_type).await {
+                                    return err_json(
+                                        StatusCode::BAD_GATEWAY,
+                                        "hetzner_resize_failed",
+                                        e,
+                                    );
+                                }
+                                sb.storage_box_type = box_type.clone();
+                                provisioned_box = Some(sb);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                target_plan = Some(plan);
+            }
+        }
+        "customer.subscription.deleted" => {
+            if let (Some(ref sb_client), Some(ref sb)) =
+                (&state.storage_box_client, &existing_box)
+            {
+                if sb_client.cfg.auto_delete_on_cancel {
+                    if let Err(e) = sb_client.delete_box(sb.id).await {
+                        return err_json(StatusCode::BAD_GATEWAY, "hetzner_delete_failed", e);
+                    }
+                    provisioned_box = None;
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut guard = state.inner.write().await;
+    let Some(inst) = guard.instances.get_mut(&key) else {
+        return err_json(StatusCode::NOT_FOUND, "instance_not_found", "Instància no trobada");
+    };
+
+    match ev_type {
+        "checkout.session.completed" | "customer.subscription.updated" => {
+            if let Some(plan) = target_plan {
+                inst.pending_dedicated_provisioning =
+                    plan.provisioning_mode == "dedicated_on_payment";
                 inst.plan_id = plan.id;
                 inst.quota_bytes = plan.quota_bytes;
+                inst.egress_cap_bytes = plan.monthly_egress_cap_bytes;
             }
+            inst.storage_box = provisioned_box;
             if let Some(cid) = stripe_cust_id {
                 inst.stripe_customer_id = Some(cid);
             }
@@ -647,6 +1096,7 @@ async fn handle_stripe_webhook(
         }
         "customer.subscription.deleted" => {
             inst.subscription_status = SubscriptionStatus::Canceled;
+            inst.storage_box = provisioned_box;
         }
         _ => {}
     }
@@ -657,6 +1107,11 @@ async fn handle_stripe_webhook(
         "instance_id": inst.instance_id,
         "plan_id": inst.plan_id,
         "quota_bytes": inst.quota_bytes,
+        "egress_cap_bytes": inst.egress_cap_bytes,
+        "unlimited_egress": inst.effective_egress_cap() == 0,
+        "storage_box_id": inst.storage_box.as_ref().map(|b| b.id),
+        "storage_box_type": inst.storage_box.as_ref().map(|b| b.storage_box_type.as_str()),
+        "pending_dedicated_provisioning": inst.pending_dedicated_provisioning,
         "subscription_status": inst.subscription_status,
     });
     drop(guard);
@@ -691,13 +1146,12 @@ async fn handle_s3_put_object(
         Ok(b) => b,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_bucket", e),
     };
-    let disk_path = match state.object_disk_path(&clean_bucket, &key) {
-        Ok(p) => p,
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_key", e),
-    };
+    if let Err(e) = sanitize_object_key(&key) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_key", e);
+    }
     let norm_key = key.trim_start_matches('/').to_string();
 
-    let (used_bytes, quota_bytes, prev_size, status) = {
+    let (used_bytes, quota_bytes, prev_size, status, storage_box) = {
         let guard = state.inner.read().await;
         let Some(inst) = guard.instances.get(&inst_id) else {
             return err_json(StatusCode::NOT_FOUND, "not_found", "Instància no trobada");
@@ -706,7 +1160,13 @@ async fn handle_s3_put_object(
             return err_json(StatusCode::FORBIDDEN, "access_denied", "El bucket no pertany a aquesta instància");
         }
         let prev = inst.objects.get(&norm_key).map(|o| o.size_bytes).unwrap_or(0);
-        (inst.used_bytes, inst.quota_bytes, prev, inst.subscription_status)
+        (
+            inst.used_bytes,
+            inst.quota_bytes,
+            prev,
+            inst.subscription_status,
+            inst.storage_box.clone(),
+        )
     };
 
     if !status.allows_uploads() {
@@ -749,27 +1209,22 @@ async fn handle_s3_put_object(
             .into_response();
     }
 
-    if let Some(parent) = disk_path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            return err_json(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string());
-        }
-    }
-    let tmp = disk_path.with_extension("part");
-    if let Err(e) = fs::write(&tmp, &body) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string());
-    }
-    if let Err(e) = fs::rename(&tmp, &disk_path) {
-        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string());
-    }
+    let etag = match state
+        .backend_put(storage_box.as_ref(), &clean_bucket, &norm_key, body)
+        .await
+    {
+        Ok(h) => h,
+        Err(e) => return err_json(StatusCode::BAD_GATEWAY, "upstream_storage_error", e),
+    };
 
-    let etag = sha256_hex(&body);
+    let backend_name = state.active_backend_name(storage_box.as_ref());
     let now = Utc::now();
     let mut guard = state.inner.write().await;
     let inst = guard.instances.get_mut(&inst_id).unwrap();
     inst.objects.insert(
-        norm_key,
+        norm_key.clone(),
         StoredObjectMeta {
-            key: key.trim_start_matches('/').to_string(),
+            key: norm_key,
             size_bytes: new_size,
             sha256_etag: etag.clone(),
             last_modified: now,
@@ -790,6 +1245,7 @@ async fn handle_s3_put_object(
                 "size_bytes": new_size,
                 "used_bytes": used_after,
                 "quota_bytes": quota_after,
+                "storage_backend": backend_name,
             })),
         )
             .into_response()
@@ -833,27 +1289,70 @@ async fn s3_read_object(
         Ok(b) => b,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_bucket", e),
     };
+    if let Err(e) = sanitize_object_key(key) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_key", e);
+    }
     let norm_key = key.trim_start_matches('/').to_string();
-    let meta = {
-        let guard = state.inner.read().await;
-        let Some(inst) = guard.instances.get(&inst_id) else {
+
+    let (meta, storage_box) = {
+        let mut guard = state.inner.write().await;
+        let Some(inst) = guard.instances.get_mut(&inst_id) else {
             return err_json(StatusCode::NOT_FOUND, "not_found", "Instància no trobada");
         };
         if inst.bucket != clean_bucket {
             return err_json(StatusCode::FORBIDDEN, "access_denied", "Bucket no autoritzat");
         }
-        inst.objects.get(&norm_key).cloned()
+        let Some(meta) = inst.objects.get(&norm_key).cloned() else {
+            return err_json(StatusCode::NOT_FOUND, "no_such_key", "Objecte no trobat");
+        };
+        if include_body {
+            inst.normalize_egress_month();
+            let cap = inst.effective_egress_cap();
+            // cap == 0 means unlimited traffic (Storage Box / SX plans)
+            if cap > 0 {
+                let projected_egress = inst.monthly_egress_bytes.saturating_add(meta.size_bytes);
+                if projected_egress > cap {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({
+                            "error": "egress_quota_exceeded",
+                            "message": format!(
+                                "Límit mensual de trànsit de sortida superat ({} B + {} B > {} B)",
+                                inst.monthly_egress_bytes, meta.size_bytes, cap
+                            ),
+                            "monthly_egress_bytes": inst.monthly_egress_bytes,
+                            "egress_cap_bytes": cap,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        (meta, inst.storage_box.clone())
     };
-    let Some(meta) = meta else {
-        return err_json(StatusCode::NOT_FOUND, "no_such_key", "Objecte no trobat");
+
+    let bytes = if include_body {
+        match state
+            .backend_get(storage_box.as_ref(), &clean_bucket, &norm_key)
+            .await
+        {
+            Ok(Some(b)) => b,
+            Ok(None) => return err_json(StatusCode::NOT_FOUND, "no_such_key", "Objecte no trobat al magatzem"),
+            Err(e) => return err_json(StatusCode::BAD_GATEWAY, "upstream_storage_error", e),
+        }
+    } else {
+        Bytes::new()
     };
-    let disk_path = match state.object_disk_path(&clean_bucket, &norm_key) {
-        Ok(p) => p,
-        Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_key", e),
-    };
-    let Ok(bytes) = fs::read(&disk_path) else {
-        return err_json(StatusCode::NOT_FOUND, "no_such_key", "Objecte no trobat a disc");
-    };
+
+    if include_body {
+        let mut guard = state.inner.write().await;
+        if let Some(inst) = guard.instances.get_mut(&inst_id) {
+            inst.normalize_egress_month();
+            inst.monthly_egress_bytes = inst.monthly_egress_bytes.saturating_add(meta.size_bytes);
+        }
+        drop(guard);
+        let _ = state.save().await;
+    }
 
     let mut resp = if include_body {
         (StatusCode::OK, bytes).into_response()
@@ -883,20 +1382,34 @@ async fn handle_s3_delete_object(
         Ok(b) => b,
         Err(e) => return err_json(StatusCode::BAD_REQUEST, "invalid_bucket", e),
     };
+    if let Err(e) = sanitize_object_key(&key) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_key", e);
+    }
     let norm_key = key.trim_start_matches('/').to_string();
-    if let Ok(path) = state.object_disk_path(&clean_bucket, &norm_key) {
-        let _ = fs::remove_file(path);
+
+    let storage_box = {
+        let guard = state.inner.read().await;
+        let Some(inst) = guard.instances.get(&inst_id) else {
+            return err_json(StatusCode::NOT_FOUND, "not_found", "Instància no trobada");
+        };
+        if inst.bucket != clean_bucket {
+            return err_json(StatusCode::FORBIDDEN, "access_denied", "Bucket no autoritzat");
+        }
+        inst.storage_box.clone()
+    };
+
+    if let Err(e) = state
+        .backend_delete(storage_box.as_ref(), &clean_bucket, &norm_key)
+        .await
+    {
+        return err_json(StatusCode::BAD_GATEWAY, "upstream_storage_error", e);
     }
 
     let mut guard = state.inner.write().await;
-    let Some(inst) = guard.instances.get_mut(&inst_id) else {
-        return err_json(StatusCode::NOT_FOUND, "not_found", "Instància no trobada");
-    };
-    if inst.bucket != clean_bucket {
-        return err_json(StatusCode::FORBIDDEN, "access_denied", "Bucket no autoritzat");
+    if let Some(inst) = guard.instances.get_mut(&inst_id) {
+        inst.objects.remove(&norm_key);
+        BackupServiceState::recompute_usage(inst);
     }
-    inst.objects.remove(&norm_key);
-    BackupServiceState::recompute_usage(inst);
     drop(guard);
     let _ = state.save().await;
     StatusCode::NO_CONTENT.into_response()
@@ -1012,7 +1525,7 @@ async fn handle_apply_retention(
         Err(r) => return r,
     };
 
-    let (bucket, matching, clamped) = {
+    let (bucket, matching, clamped, storage_box) = {
         let guard = state.inner.read().await;
         let Some(inst) = guard.instances.get(&inst_id) else {
             return err_json(StatusCode::NOT_FOUND, "not_found", "Instància no trobada");
@@ -1031,7 +1544,7 @@ async fn handle_apply_retention(
             .filter(|o| o.key.starts_with(&clean_pfx) || o.key.contains(&format!("/{}/{}/", body.app_id, body.filesystem_name)))
             .map(|o| (o.key.clone(), o.last_modified))
             .collect();
-        (inst.bucket.clone(), entries, clamped)
+        (inst.bucket.clone(), entries, clamped, inst.storage_box.clone())
     };
 
     let total = matching.len();
@@ -1043,15 +1556,24 @@ async fn handle_apply_retention(
     );
     let kept = total.saturating_sub(to_delete.len());
 
+    let mut deleted_keys = Vec::new();
+    for k in &to_delete {
+        if let Err(e) = state
+            .backend_delete(storage_box.as_ref(), &bucket, k)
+            .await
+        {
+            tracing::warn!("Error eliminant objecte '{k}' durant retenció: {e}");
+            continue;
+        }
+        deleted_keys.push(k.clone());
+    }
+
     let mut reclaimed = 0u64;
     let mut guard = state.inner.write().await;
     if let Some(inst) = guard.instances.get_mut(&inst_id) {
-        for k in &to_delete {
+        for k in &deleted_keys {
             if let Some(meta) = inst.objects.remove(k) {
                 reclaimed = reclaimed.saturating_add(meta.size_bytes);
-            }
-            if let Ok(path) = state.object_disk_path(&bucket, k) {
-                let _ = fs::remove_file(path);
             }
         }
         BackupServiceState::recompute_usage(inst);
@@ -1062,8 +1584,8 @@ async fn handle_apply_retention(
 
     Json(json!({
         "kept": kept,
-        "deleted": to_delete.len(),
-        "deleted_keys": to_delete,
+        "deleted": deleted_keys.len(),
+        "deleted_keys": deleted_keys,
         "reclaimed_bytes": reclaimed,
         "used_bytes": used_after,
         "clamped_retention": clamped,

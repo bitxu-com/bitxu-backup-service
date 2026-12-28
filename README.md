@@ -1,30 +1,42 @@
 # bitxu-backup-service
 
-Servei independent de **Bitxu Managed S3** per a còpies de seguretat Zero-Knowledge amb quotes estrictes d'espai per nivells, facturació via Stripe i aplicació de polítiques de retenció GFS (*daily / weekly / monthly*).
+Servei independent de **Bitxu Cloud Storage** amb **risc zero (*pay-first*)**: primer cobra via Stripe Checkout, després aprovisiona automàticament la **Hetzner Storage Box** dedicada (`bx11` / `bx21` / `bx31` / `bx41`) via `POST /v1/storage_boxes`, i ofereix emmagatzematge Zero-Knowledge amb trànsit il·limitat i **≥ 100% de markup verificat** sobre el cost real.
 
-> Llicència: `Elastic-2.0` — compatible amb clústers sobirans `bitxu-ctl` sense dependència obligatòria: els clústers Bitxu poden usar el seu propi S3, el mòdul local plugable `bitxu-mod-s3`, o aquest servei gestionat.
+> Llicència: `Elastic-2.0` — compatible amb clústers sobirans `bitxu-ctl` sense dependència obligatòria.
 
-## Plans i quotes
+## Plans directes Hetzner (≥ 100% markup garantit)
 
-| Pla | Capacitat | Límit de retenció (diari / setmanal / mensual) | Variable Stripe |
-| --- | --- | --- | --- |
-| `tier-100gb` | 100 GiB | 30 / 12 / 12 | `STRIPE_PRICE_100GB` |
-| `tier-500gb` | 500 GiB | 90 / 26 / 24 | `STRIPE_PRICE_500GB` |
-| `tier-1tb` | 1 TiB | 365 / 52 / 60 | `STRIPE_PRICE_1TB` |
+| Pla | Capacitat | Producte Hetzner | Cost Hetzner (s/IVA) | Preu Bitxu | Trànsit | Variable Stripe |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tier-free` | 2 GiB | Local (Bitxu server) | 0 € | **0 €/mes** | 10 GiB/mes | — |
+| `tier-1tb` | 1 TiB | `bx11` (auto API) | 3,20 € | **7,90 €/mes** | Il·limitat | `STRIPE_PRICE_1TB` |
+| `tier-5tb` | 5 TiB | `bx21` (auto API) | 10,90 € | **24,00 €/mes** | Il·limitat | `STRIPE_PRICE_5TB` |
+| `tier-10tb` | 10 TiB | `bx31` (auto API) | 20,80 € | **45,00 €/mes** | Il·limitat | `STRIPE_PRICE_10TB` |
+| `tier-20tb` | 20 TiB | `bx41` (auto API) | 40,60 € | **89,00 €/mes** | Il·limitat | `STRIPE_PRICE_20TB` |
+| `tier-66tb` | ~66 TiB | `sx65` (4×22 TB RAID-5) | 274,00 € | **590,00 €/mes** | Il·limitat | `STRIPE_PRICE_66TB` |
+| `tier-154tb` | ~154 TiB | `sx135` (8×22 TB RAID-5) | 449,00 € | **950,00 €/mes** | Il·limitat | `STRIPE_PRICE_154TB` |
 
-## Endpoints principals
+## Flux sense risc (*Pay-First*)
 
-- `GET /healthz`: salut del servei.
-- `GET /api/plans`: catàleg de plans i límits de retenció.
-- `POST /api/instances`: aprovisiona una instància (`instance_token`, `access_key`, `secret_key`, `s3_bucket`).
-- `GET /api/instances/me`: estat de quota (`used_bytes`, `quota_bytes`, `remaining_bytes`, `subscription_status`).
-- `POST /api/billing/checkout`: crea sessió Stripe Checkout per contractar o ampliar capacitat.
-- `POST /api/billing/stripe/webhook`: processa webhooks Stripe signats (`Stripe-Signature` HMAC-SHA256) i actualitza pla/quota/estat.
-- `PUT|GET|HEAD|DELETE /s3/{bucket}/{key}` i `GET /s3/{bucket}?list-type=2&prefix=...`: gateway S3 amb **quota dura** (`507 Insufficient Storage` / `QuotaExceeded`, `402 Payment Required` si la subscripció està cancel·lada).
-- `POST /api/retention/apply`: aplica retenció per app/filesystem respectant el topall del pla contractat.
+1. `POST /api/instances` activa sempre **`tier-free` (2 GiB)** sense comprar res a Hetzner.
+2. L'usuari paga per avançat via `POST /api/billing/checkout` (Stripe).
+3. El webhook signat `POST /api/billing/stripe/webhook` (`checkout.session.completed`) crea la **Storage Box** dedicada (`bx11`–`bx41`) via API d'Hetzner (o marca `pending_dedicated_provisioning` per a `sx65`/`sx135`).
+4. Les operacions `PUT`/`GET`/`DELETE` passen per WebDAV sobre HTTPS cap a la seva Storage Box dedicada (amb quota dura `507`).
+5. Si fa upgrade (`customer.subscription.updated`), executa `POST /v1/storage_boxes/{id}/actions/change_type`. Si cancel·la (`customer.subscription.deleted`), bloqueja pujades (`402`) i opcionalment elimina la caixa si `BITXU_HETZNER_AUTO_DELETE_ON_CANCEL=true`.
+
+## Variables d'entorn
+
+| Variable | Per defecte | Descripció |
+| --- | --- | --- |
+| `BITXU_HETZNER_API_TOKEN` | — | Token API de la Consola Hetzner (activa aprovisionament automàtic de Storage Boxes). |
+| `BITXU_HETZNER_LOCATION` | `fsn1` | Ubicació UE (`fsn1`, `hel1`). |
+| `BITXU_HETZNER_AUTO_DELETE_ON_CANCEL` | `false` | Elimina automàticament la Storage Box en cancel·lar subscripció (`false` per evitar pèrdua accidental de dades). |
+| `BITXU_HETZNER_S3_ACCESS_KEY` / `SECRET_KEY` | — | Fallback S3 SigV4 opcional per a objectes sense Storage Box pròpia. |
+| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | — | Credencials Stripe per a cobrament previ i verificació HMAC. |
+| `BITXU_CORS_ORIGIN` | `https://bitxu.com` | Origen CORS autoritzat per a l'onboarding web. |
 
 ## Verificació local
 
 ```bash
-./scripts/validate.sh
+cargo test
 ```

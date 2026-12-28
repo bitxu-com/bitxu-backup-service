@@ -13,7 +13,7 @@ spec:
     - ReadWriteOnce
   resources:
     requests:
-      storage: 2Ti
+      storage: 10Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -32,7 +32,7 @@ spec:
     spec:
       containers:
         - name: bitxu-backup-service
-          image: ghcr.io/bitxu-com/bitxu-backup-service:1.0.0
+          image: ghcr.io/bitxu-com/bitxu-backup-service:1.2.0
           ports:
             - containerPort: 8090
           env:
@@ -42,6 +42,38 @@ spec:
               value: "/var/lib/bitxu-backup-service"
             - name: BITXU_PUBLIC_URL
               value: "https://backup.is.bitxu.com"
+            - name: BITXU_CORS_ORIGIN
+              value: "https://bitxu.com"
+            - name: BITXU_HETZNER_LOCATION
+              value: "fsn1"
+            - name: BITXU_HETZNER_AUTO_DELETE_ON_CANCEL
+              value: "false"
+            - name: BITXU_HETZNER_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-hetzner-api
+                  key: api_token
+                  optional: true
+            - name: BITXU_HETZNER_S3_REGION
+              value: "fsn1"
+            - name: BITXU_HETZNER_S3_ENDPOINT
+              value: "https://fsn1.your-objectstorage.com"
+            - name: BITXU_HETZNER_S3_BUCKET
+              value: "bitxu-sovereign-vault"
+            - name: BITXU_HETZNER_S3_BUCKET_MODE
+              value: "shared_prefix"
+            - name: BITXU_HETZNER_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-hetzner-s3
+                  key: access_key
+                  optional: true
+            - name: BITXU_HETZNER_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-hetzner-s3
+                  key: secret_key
+                  optional: true
             - name: STRIPE_SECRET_KEY
               valueFrom:
                 secretKeyRef:
@@ -53,6 +85,42 @@ spec:
                 secretKeyRef:
                   name: bitxu-backup-stripe
                   key: stripe_webhook_secret
+                  optional: true
+            - name: STRIPE_PRICE_1TB
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: price_1tb
+                  optional: true
+            - name: STRIPE_PRICE_5TB
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: price_5tb
+                  optional: true
+            - name: STRIPE_PRICE_10TB
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: price_10tb
+                  optional: true
+            - name: STRIPE_PRICE_20TB
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: price_20tb
+                  optional: true
+            - name: STRIPE_PRICE_66TB
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: price_66tb
+                  optional: true
+            - name: STRIPE_PRICE_154TB
+              valueFrom:
+                secretKeyRef:
+                  name: bitxu-backup-stripe
+                  key: price_154tb
                   optional: true
           volumeMounts:
             - name: vault-data
